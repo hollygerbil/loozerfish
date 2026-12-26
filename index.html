@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<title>LoozerFish</title>
+<meta name="claude:search" content="A playable chess board against LoozerFish, a computer opponent for misère chess (also called selfmate or losing-by-checkmate chess): ordinary rules, but whoever gets checkmated wins. The player picks a side and a thinking time and moves by tapping or dragging; a cartoon fish, billed as the worst chess player in the world, comments on its own bad luck. Hebrew page, deep-sea teal with a sand and teal board and a coral fish.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;700&family=Secular+One&display=swap">
+<style>
+:root{color-scheme:dark;--deep:#083c45;--mid:#0d5660;--line:#2f7f88;--sand:#f3e2bd;--sea:#4fa3a4;--ink:#f7f3e8;--soft:#b9d9d6;--coral:#ff7656;--dark:#1c2b2e}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;min-height:100vh;background:var(--deep);color:var(--ink);font:16px/1.5 Rubik,Arial,sans-serif;overflow-x:clip;position:relative;isolation:isolate}
+.floor{position:absolute;inset:auto 0 0;width:100%;height:min(46vh,420px);z-index:-1}
+main{max-width:1120px;margin:auto;padding:18px 16px 40px;display:grid;gap:14px 28px;grid-template-columns:minmax(0,1fr)}
+h1,h2{font-family:"Secular One",Rubik,Arial,sans-serif;font-weight:400;margin:0;line-height:1.05}
+h1{font-size:clamp(30px,6vw,44px);direction:ltr;text-align:right}h2{font-size:21px}p{margin:0}
+header p{margin-top:6px;color:var(--soft);max-width:34rem}header .pitch{color:var(--ink);font-size:18px;line-height:1.4}header .rule{font-size:15px}header b{color:var(--ink)}#res{margin:8px 0 0;font-weight:700}
+.say{display:flex;align-items:center;gap:12px}.say svg{flex:none;width:104px;height:80px;overflow:visible}
+.say p{background:var(--sand);color:var(--dark);border-radius:16px 4px 16px 16px;padding:10px 14px;font-weight:500;flex:1;min-height:92px;display:flex;align-items:center}
+.bar{height:8px;border-radius:4px;background:var(--mid);overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;width:0;background:var(--coral)}
+.board{direction:ltr;width:100%;max-width:min(100%,calc(100vh - 40px));margin-inline:auto;aspect-ratio:1;display:grid;grid-template:repeat(8,1fr)/repeat(8,1fr);border:6px solid #05282e;border-radius:12px;overflow:hidden;position:relative;user-select:none;-webkit-user-select:none;box-shadow:0 10px 0 #052b31}
+.board button{all:unset;position:relative;cursor:default;background:var(--sand);-webkit-tap-highlight-color:transparent}.board button.d{background:var(--sea)}
+.board button.last::before,.board button.sel::before,.board button.chk::before{content:"";position:absolute;inset:0;background:#ffd23f;opacity:.45}
+.board button.sel::before{opacity:.8}.board button.chk::before{background:radial-gradient(circle,#ff3d1f 25%,transparent 72%);opacity:.9}
+.board button.to::after{content:"";position:absolute;inset:34%;border-radius:50%;background:#0a3a42;opacity:.55}
+.board button.to.full::after{inset:4%;background:none;border:4px solid #0a3a42}
+.board button.mine{cursor:grab;touch-action:none}.board button.to{cursor:pointer}
+.board button:focus-visible{outline:3px solid var(--coral);outline-offset:-3px;z-index:2}
+.board svg{position:absolute;inset:2%;width:96%;height:96%;pointer-events:none}.board svg.up{opacity:.3}
+.board small{position:absolute;font-size:clamp(9px,1.6vw,12px);font-weight:700;color:#2a6b70;line-height:1;pointer-events:none}.board .d small{color:#e9f3df}
+.board .f{right:4%;bottom:4%}.board .r{left:4%;top:4%}
+.ghost{position:fixed;z-index:9;pointer-events:none;transform:translate(-50%,-62%)}
+.pick{position:absolute;inset:0;display:grid;place-content:center;background:#05282ecc;z-index:5}.pick div{display:flex;gap:8px;background:var(--sand);border-radius:14px;padding:10px}
+.pick button{all:unset;width:clamp(56px,14vw,76px);aspect-ratio:1;background:var(--sea);border-radius:10px;cursor:pointer;position:relative}
+[hidden]{display:none!important}
+.side{display:grid;gap:14px;align-content:start}
+.panel{background:var(--mid);border-radius:14px;padding:14px 16px;display:grid;gap:12px}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.row button,.seg label{font:500 16px Rubik,Arial,sans-serif;min-height:44px;padding:0 16px;border-radius:10px;border:2px solid var(--line);background:transparent;color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;flex:1 1 auto}
+.row button:hover,.seg label:hover{border-color:var(--soft)}.row button:disabled{opacity:.45;cursor:default}
+.row .go{background:var(--coral);border-color:var(--coral);color:#2a0d05;font-weight:700}
+.row button:focus-visible,.seg input:focus-visible+span,.pick button:focus-visible{outline:3px solid var(--sand);outline-offset:3px}
+fieldset{border:0;margin:0;padding:0}legend{padding:0 0 6px;color:var(--soft)}
+.seg input{position:absolute;opacity:0}.seg label:has(:checked){background:var(--sand);border-color:var(--sand);color:var(--dark)}
+.seg label:has(:focus-visible){outline:3px solid var(--coral);outline-offset:2px}
+ol{direction:ltr;list-style:none;margin:0;padding:0;max-height:210px;overflow-y:auto;display:grid;grid-template-columns:auto 1fr 1fr;gap:2px 14px;font-variant-numeric:tabular-nums}
+ol li{display:contents}ol i{font-style:normal;color:var(--soft)}.none{color:var(--soft)}
+footer{color:var(--soft);font-size:14px;grid-column:1/-1}a{color:var(--sand)}
+@media(min-width:660px){main{grid-template-columns:minmax(0,1.75fr) minmax(230px,1fr);padding-top:26px}.play{grid-row:1/3;grid-column:1}header,.side{grid-column:2}.say{margin-top:14px;align-items:flex-end}.say svg{width:92px}}
+@media(max-width:659px){.play{order:1}.side{order:2}footer{order:3}.board{max-width:min(100%,calc(100vh - 210px))}}
+.fish .fin{transform-origin:62px 46px;animation:fin 2.4s ease-in-out infinite}@keyframes fin{50%{transform:rotate(-14deg)}}
+.fish .x,.fish .sad,.think .open,.won .open,.won .smile,.lost .smile{display:none}.fish .half,.fish .grin{display:none}.think .half,.won .x,.won .sad,.lost .grin{display:inline}
+@media(prefers-reduced-motion:reduce){.fish .fin{animation:none}}
+</style></head><body>
+<svg class="floor" viewBox="0 0 1200 420" preserveAspectRatio="none" aria-hidden="true"><path fill="#0a4852" d="M0 150C180 70 330 190 540 130S930 60 1200 140V420H0z"/><path fill="#0c5560" d="M0 260C220 190 420 300 660 240s360-60 540 0V420H0z"/><path fill="#127079" d="M70 420c-24-70 22-96 2-168 40 60 16 100 34 168zM128 420c-10-50 20-70 8-120 30 44 12 76 24 120zM1080 420c-24-80 24-110 4-190 42 68 18 116 36 190zM1140 420c-8-44 18-60 8-104 26 40 10 66 20 104z"/><path fill="#0e6069" d="M0 360c260-50 480 30 720-8s340-20 480 6v62H0z"/></svg>
+<main>
+<header><h1>LoozerFish</h1><p class="pitch">LoozerFish הוא שחקן השחמט הכי גרוע בעולם. גם אם תנסו בכוח להפסיד לו, הוא עדיין יפסיד.</p><p class="rule">חוקי שחמט רגילים, רק שכאן <b>מי שמקבל מט מנצח.</b></p></header>
+<section class="play" aria-label="לוח המשחק"><div class="board" id="board"></div></section>
+<div class="side">
+ <div class="say"><svg id="fish" class="fish" viewBox="0 0 130 100" aria-hidden="true">
+  <path fill="#d9502f" d="M96 52c14-6 20-24 32-28-5 14-5 40 2 56-14-3-22-20-34-24z"/>
+  <path fill="#ff7656" d="M8 54C16 24 48 14 74 24c18 7 28 20 30 30-4 14-18 28-38 32C38 91 14 78 8 54z"/>
+  <path fill="#e65f3f" d="M13 65c12 16 32 24 53 21 20-4 34-18 38-32-22 18-62 24-91 11z"/>
+  <path fill="#f3e2bd" d="M70 22c9 4 14 7 19 12-7 13-8 28-2 42-6 5-12 8-19 10-9-20-9-44 2-64z"/>
+  <path class="fin" fill="#d9502f" d="M50 58c8-6 20-4 24 2-2 10-14 16-24 14 4-6 4-10 0-16z"/>
+  <g class="open"><circle cx="33" cy="44" r="11" fill="#fff"/><circle cx="30" cy="45" r="5" fill="#1c2b2e"/><circle cx="28.500" cy="43" r="1.600" fill="#fff"/></g>
+  <g class="half"><circle cx="33" cy="44" r="11" fill="#fff"/><circle cx="35" cy="38" r="5" fill="#1c2b2e"/><path fill="#e65f3f" d="M21 47a12 12 0 0 0 24 0l-12 3z"/></g>
+  <g class="x" stroke="#1c2b2e" stroke-width="4" stroke-linecap="round"><path d="M26 37l13 13M39 37L26 50"/></g>
+  <g fill="none" stroke="#7d2310" stroke-width="3.500" stroke-linecap="round"><path class="smile" d="M12 62c5 4 11 5 16 3"/><path class="sad" d="M13 68c4-5 10-6 15-3"/></g><path class="grin" fill="#7d2310" d="M11 60c8 4 15 4 22 1-2 9-6 13-12 13-5 0-8-5-10-14z"/>
+  <g transform="rotate(-24 40 14)"><path fill="#ffd23f" stroke="#a87708" stroke-width="1.500" stroke-linejoin="round" d="M28 22l-3-16 9 7 6-11 6 11 9-7-3 16z"/></g></svg>
+  <p id="say" role="status" aria-live="polite">רגע, אני מחפש איפה שמתי את הלוח.</p></div>
+ <p id="res" role="status" hidden></p>
+ <div id="load"><span id="loadt">טוען את הלוח</span><div class="bar"><i id="bari"></i></div><div class="row" id="again" hidden style="margin-top:10px"><button id="retry">לנסות שוב</button></div></div>
+ <section class="panel" aria-label="משחק חדש והגדרות">
+  <fieldset class="seg"><legend>הצד שלכם במשחק הבא</legend><div class="row"><label><input type="radio" name="side" id="side-w" value="w" checked><span>לבן</span></label><label><input type="radio" name="side" id="side-b" value="b"><span>שחור</span></label></div></fieldset>
+  <fieldset class="seg"><legend>כמה זמן הדג חושב</legend><div class="row"><label><input type="radio" name="ms" id="ms-1" value="300"><span>חטוף</span></label><label><input type="radio" name="ms" id="ms-2" value="1200" checked><span>רגיל</span></label><label><input type="radio" name="ms" id="ms-3" value="4000"><span>לעומק</span></label></div></fieldset>
+  <div class="row"><button class="go" id="new">משחק חדש</button><button id="undo" disabled>החזרת מהלך</button><button id="flip">סיבוב הלוח</button></div>
+ </section>
+ <section class="panel"><h2>מהלכים</h2><p class="none" id="none">עוד לא שיחקתם.</p><ol id="list"></ol><div class="row"><button id="copy" disabled>העתקת המשחק</button></div></section>
+</div>
+<footer><p>המנוע רץ אצלכם בדפדפן, ובכניסה יורדים כ-33MB. מבוסס על <a href="https://github.com/Myonpasu/Tsumi">Tsumi</a> בגרסה ששונתה כדי לסיים משחקים מהר יותר, ולא מטעם היוצר שלו; חלק מהקוד מקורו ב-Stockfish. תוכנה חופשית תחת <a href="LICENSE.txt">GPL-3.0</a>, בלי אחריות: <a href="changes.txt">השינויים בקוד ואיך בונים</a>. ציורי הכלים: Colin M.L. Burnett.</p></footer>
+</main>
+<script src="lines.js"></script>
+<script>
+{
+const $ = i => document.getElementById(i), FILES = "abcdefgh";
+// ---- pieces -----------------------------------------------------------------------------------------------------
+const ART = {
+ p: `<path d="m22.5 9c-2.21 0-4 1.79-4 4 0 .89.29 1.71.78 2.38C17.33 16.5 16 18.59 16 21c0 2.03.94 3.84 2.41 5.03C15.41 27.09 11 31.58 11 39.5H34C34 31.58 29.59 27.09 26.59 26.03 28.06 24.84 29 23.03 29 21 29 18.59 27.67 16.5 25.72 15.38 26.21 14.71 26.5 13.89 26.5 13c0-2.21-1.79-4-4-4z"/>`,
+ r: `<path d="M9 39h27v-3H9zM12 36v-4h21v4zM11 14V9h4v2h5V9h5v2h5V9h4v5l-3 3v12.500l1.500 2.500h-20l1.500-2.500V17z"/><path class="i" d="M11 14h23M14 17h17M14 29.500h17"/>`,
+ n: `<path d="M22 10C32.500 11 38.500 18 38 39H15C15 30 25 32.500 23 18"/><path d="M24 18C24.380 20.910 18.450 25.370 16 27 13 29 13.180 31.340 11 31 9.958 30.060 12.410 27.960 11 28 10 28 11.190 29.230 10 30 9 30 5.997 31 6 26 6 24 12 14 12 14S13.890 12.100 14 10.500C13.270 9.506 13.500 8.500 13.500 7.500 14.500 6.500 16.500 10 16.500 10H18.500S19.280 8.008 21 7C22 7 22 10 22 10"/><path class="e" d="M9.500 25.500a.5.5 0 1 1-1 0 .5.5 0 1 1 1 0zM14.930 15.750a.5 1.500 30 1 1-.866-.5.5 1.500 30 1 1 .866.5z"/>`,
+ b: `<path d="M9 36C12.390 35.030 19.110 36.430 22.500 34 25.890 36.430 32.610 35.030 36 36 36 36 37.650 36.540 39 38 38.320 38.970 37.350 38.990 36 38.500 32.610 37.530 25.890 38.960 22.500 37.500 19.110 38.960 12.390 37.530 9 38.500 7.650 38.990 6.680 38.970 6 38 7.350 36.540 9 36 9 36zM15 32C17.500 34.500 27.500 34.500 30 32 30.500 30.500 30 30 30 30 30 27.500 27.500 26 27.500 26 33 24.500 33.500 14.500 22.500 10.500 11.500 14.500 12 24.500 17.500 26 17.500 26 15 27.500 15 30 15 30 14.500 30.500 15 32z"/><circle cx="22.500" cy="8" r="2.500"/><path class="i" d="M17.500 26h10M15 30h15M22.500 15.500v5M20 18h5"/>`,
+ q: `<path d="M9 26C17.500 24.500 30 24.500 36 26L38.500 13.500 31 25 30.700 10.900 25.500 24.500 22.500 10 19.500 24.500 14.300 10.900 14 25 6.500 13.500z"/><path d="M9 26C9 28 10.500 28 11.500 30 12.500 31.500 12.500 31 12 33.500 10.500 34.500 11 36 11 36 9.500 37.500 11 38.500 11 38.500 17.500 39.500 27.500 39.500 34 38.500 34 38.500 35.500 37.500 34 36 34 36 34.500 34.500 33 33.500 32.500 31 32.500 31.500 33.500 30 34.500 28 36 28 36 26 27.500 24.500 17.500 24.500 9 26z"/><circle cx="6" cy="12" r="2"/><circle cx="14" cy="9" r="2"/><circle cx="22.500" cy="8" r="2"/><circle cx="31" cy="9" r="2"/><circle cx="39" cy="12" r="2"/><path class="i" d="M11.500 30C15 29 30 29 33.500 30M12 33.500C18 32.500 27 32.500 33 33.500"/>`,
+ k: `<path class="c" d="M22.500 11.630V6M20 8h5"/><path d="M22.500 25S27 17.500 25.500 14.500C25.500 14.500 24.500 12 22.500 12S19.500 14.500 19.500 14.500C18 17.500 22.500 25 22.500 25"/><path d="M12.500 37C18 40.500 27 40.500 32.500 37V30S41.500 25.500 38.500 19.500C34.500 13 25 16 22.500 23.500V27 23.500C20 16 10.500 13 6.500 19.500 3.500 25.500 12.500 30 12.500 30z"/><path class="i" d="M12.500 30C18 27 27 27 32.500 30M12.500 33.500C18 30.500 27 30.500 32.500 33.500M12.500 37C18 34 27 34 32.500 37"/>` };
+const NAME = { p: "רגלי", r: "צריח", n: "פרש", b: "רץ", q: "מלכה", k: "מלך" };
+const style = document.createElement("style");
+style.textContent = `.pc{stroke-width:1.500;stroke-linejoin:round;stroke-linecap:round}.pw{fill:#fffdf6;stroke:#1c2b2e}.pb{fill:#26383c;stroke:#0b1517}.pc .i{fill:none}.pb .i,.pb .c{stroke:#e8efe9}.pb .c{stroke:#0b1517;stroke-width:2.500}.pw .e{fill:#1c2b2e}.pb .e{fill:#e8efe9;stroke:#e8efe9}`;
+document.head.append(style);
+const piece = c => `<svg class="pc ${c === c.toLowerCase() ? "pb" : "pw"}" viewBox="0 0 45 45" aria-hidden="true">${ART[c.toLowerCase()]}</svg>`;
+
+// ---- engine -----------------------------------------------------------------------------------------------------
+let seq = 0, netReady; const waits = new Map(), ready = new Promise(r => netReady = r);
+let worker;
+const ask = (t, o = {}) => new Promise(r => { const id = ++seq; waits.set(id, r); worker.postMessage({ t, id, ...o }); });
+function failed(m) {
+  $("load").hidden = false; $("again").hidden = false; $("bari").style.width = 0;
+  $("loadt").textContent = typeof WebAssembly === "object" ? "הדג לא הצליח להגיע. כדאי לבדוק את החיבור לאינטרנט, או לעדכן את הדפדפן אם הוא ישן." : "הדפדפן הזה לא תומך במנוע. נסו דפדפן עדכני.";
+  console.error(m);
+}
+function onWorker({ data: d }) {
+  if (d.id) { waits.get(d.id)?.(d.r); waits.delete(d.id); }
+  else if (d.e === "progress") { $("bari").style.width = 100 * d.n / d.of + "%"; $("loadt").textContent = `הדג בדרך: ${Math.round(d.n / 1e6)} מתוך ${Math.round(d.of / 1e6)}MB. אפשר כבר להתחיל לשחק.`; }
+  else if (d.e === "ready") { $("load").hidden = true; netReady(); }
+  else if (d.e === "error") failed(d.m);
+}
+
+// ---- game -------------------------------------------------------------------------------------------------------
+// S is what is saved; P[k] is the position after k moves.
+let S = { moves: [], me: "w", ms: 1200, flip: false }, P = [], sans = [], gen = 0, sel = null, thinking = false, over = null, seesMate = 0;
+const parse = s => {
+  const [fen, mv, chk, dead] = s.split("|"), [b, turn, cast, ep, half] = fen.split(" "), sq = {};
+  b.split("/").forEach((row, i) => { let f = 0; for (const c of row) if (c > "0" && c < "9") f += +c; else sq[FILES[f++] + (8 - i)] = c; });
+  return { sq, turn, half: +half, key: [b, turn, cast, ep].join(" "), moves: mv.trim() ? mv.trim().split(" ").map(m => m.replace("+", "")) : [], check: chk === "1", dead: dead === "1" };
+};
+const cur = () => P[P.length - 1];
+function san(p, m, q) {
+  const from = m.slice(0, 2), to = m.slice(2, 4), c = p.sq[from], k = c.toLowerCase(), tail = q.check ? (q.moves.length ? "+" : "#") : "";
+  if (k === "k" && Math.abs(from.charCodeAt(0) - to.charCodeAt(0)) === 2) return (to[0] === "g" ? "O-O" : "O-O-O") + tail;
+  const take = p.sq[to] || (k === "p" && from[0] !== to[0]) ? "x" : "";
+  if (k === "p") return (take ? from[0] + "x" : "") + to + (m[4] ? "=" + m[4].toUpperCase() : "") + tail;
+  const others = [...new Set(p.moves.filter(x => x.slice(2, 4) === to && x.slice(0, 2) !== from && p.sq[x.slice(0, 2)] === c).map(x => x.slice(0, 2)))];
+  const dis = !others.length ? "" : others.every(o => o[0] !== from[0]) ? from[0] : others.every(o => o[1] !== from[1]) ? from[1] : from;
+  return k.toUpperCase() + dis + take + to + tail;
+}
+function result() {
+  const p = cur();
+  if (!p.moves.length) return p.check ? { win: p.turn, why: "מט" } : { why: "פט: אין מהלך חוקי ואין שח" };
+  if (p.dead) return { why: "לא נשארו כלים שיכולים לתת מט" };
+  if (P.filter(x => x.key === p.key).length > 2) return { why: "אותה עמדה חזרה שלוש פעמים" };
+  if (p.half >= 100) return { why: "חמישים מהלכים בלי אכילה ובלי מהלך רגלי" };
+  return null;
+}
+// What was said is remembered in this browser, so a line comes back only after the rest of its list (lines.js), even in later games.
+let told = {}; try { told = JSON.parse(localStorage.getItem("loozerfish-said")) || {}; } catch {}
+function line(pool, fill = {}) {
+  const key = [pool, S.moves.length, S.moves[S.moves.length - 1], fill.n].join();
+  if (S.said?.k === key) return S.said.t;   // the same moment, drawn again
+  const all = LINES[pool], used = (Array.isArray(told[pool]) ? told[pool] : []).filter(i => i < all.length), left = [...all.keys()].filter(i => !used.includes(i));
+  const i = left.length ? left[Math.floor(Math.random() * left.length)] : used.splice(Math.floor(Math.random() * used.length / 3), 1)[0];   // all said: one of the oldest
+  told[pool] = [...used, i]; S.said = { k: key, t: all[i].replace("{p}", fill.p).replace("{n}", fill.n) };
+  try { localStorage.setItem("loozerfish-said", JSON.stringify(told)); } catch {}
+  save(); return S.said.t;
+}
+// Which list fits the moment. The fish believes it is playing ordinary chess; the line under it says who really won.
+function moment() {
+  const p = cur(), n = S.moves.length, m = S.moves[n - 1] || "", s = sans[n - 1] || "", took = s.includes("x") && { p: NAME[(P[n - 1].sq[m.slice(2, 4)] || "p").toLowerCase()] };
+  if (over) return [over.win ? (over.win === S.me ? "gave" : "mated") : "draw"];
+  if (p.turn !== S.me) return p.check ? ["eek"] : took ? ["ouch", took] : ["think"];
+  if (!n) return ["start"];
+  if (seesMate) return seesMate === 1 ? ["mate1"] : ["mate", { n: seesMate === 2 ? "שני מהלכים" : seesMate + " מהלכים" }];
+  return p.check ? ["check"] : s.includes("=") ? ["promo"] : s.startsWith("O-O") ? ["castle"] : took ? ["took", took] : ["turn"];
+}
+function speak() {
+  const thinking = !over && cur().turn !== S.me;
+  const t = thinking && S.ms < 1000 ? $("say").textContent : line(...moment());   // a quick answer leaves no time to read
+  const res = !over ? "" : over.win ? (over.win === S.me ? "קיבלתם מט, אז ניצחתם!" : "LoozerFish קיבל מט, אז הוא ניצח.") : `תיקו. ${over.why}.`;
+  if ($("say").textContent !== t) $("say").textContent = t;
+  if ($("res").textContent !== res) $("res").textContent = res;
+  $("res").hidden = !res;
+  $("fish").setAttribute("class", "fish " + (thinking ? "think" : over?.win ? (over.win === S.me ? "lost" : "won") : ""));
+}
+function draw() {
+  const p = cur(), last = S.moves[S.moves.length - 1] || "", mine = p.turn === S.me && !over, b = $("board"), focus = document.activeElement?.dataset?.s;
+  const tos = sel ? p.moves.filter(m => m.startsWith(sel)).map(m => m.slice(2, 4)) : [], white = (S.me === "w") !== S.flip;
+  b.innerHTML = Array.from({ length: 64 }, (_, i) => {
+    const f = white ? i % 8 : 7 - i % 8, r = white ? 8 - (i >> 3) : 1 + (i >> 3), s = FILES[f] + r, c = p.sq[s], own = c && (c < "a" ? "w" : "b") === S.me;
+    const k = [(f + r) % 2 ? "d" : "", last.slice(0, 4).match(/../g)?.includes(s) ? "last" : "", s === sel ? "sel" : "", c && p.check && c === (p.turn === "w" ? "K" : "k") ? "chk" : "", tos.includes(s) ? "to" + (c ? " full" : "") : "", own && mine ? "mine" : ""].join(" ");
+    return `<button class="${k}" data-s="${s}" tabindex="${(focus || (white ? "e2" : "e7")) === s ? 0 : -1}" aria-label="${s}${c ? ` ${NAME[c.toLowerCase()]} ${c < "a" ? "לבן" : "שחור"}` : ""}">${c ? piece(c) : ""}${i % 8 ? "" : `<small class="r">${r}</small>`}${i > 55 ? `<small class="f">${FILES[f]}</small>` : ""}</button>`;
+  }).join("");
+  if (focus) b.querySelector(`[data-s=${focus}]`)?.focus({ preventScroll: true });
+  let h = ""; for (let i = 0; i < sans.length; i += 2) h += `<li><i>${i / 2 + 1}.</i><span>${sans[i]}</span><span>${sans[i + 1] || ""}</span></li>`;
+  $("list").innerHTML = h; $("list").scrollTop = 1e6; $("none").hidden = !!sans.length; $("copy").disabled = !sans.length;
+  $("undo").disabled = !S.moves.some((_, i) => (i % 2 ? "b" : "w") === S.me);
+  speak();
+}
+const save = () => { try { localStorage.setItem("loozerfish", JSON.stringify(S)); } catch {} };
+
+async function play(m, mate = 0) {   // mate: the engine's own move, and the player must mate it within this many
+  const g = ++gen; sel = null; seesMate = Math.max(0, mate); S.moves.push(m);
+  const [q] = await ask("states", { moves: S.moves, from: S.moves.length });
+  if (g !== gen) return;
+  const n = parse(q); sans.push(san(cur(), m, n)); P.push(n); over = result(); save(); draw(); turn();
+}
+async function turn() {
+  if (over || cur().turn === S.me) return;
+  const g = gen, t = Date.now(); await ready; if (g !== gen) return;
+  const r = await ask("go", { moves: S.moves, ms: S.ms }); if (g !== gen) return;
+  await new Promise(f => setTimeout(f, Math.max(0, 350 - (Date.now() - t)))); if (g !== gen) return;
+  await play(r.best, r.mate);
+}
+function fresh() {
+  gen++; S.moves = []; S.me = document.querySelector("[name=side]:checked").value; S.flip = false; S.said = null; P = P.slice(0, 1); sans = []; sel = over = null; seesMate = 0;
+  worker.postMessage({ t: "new" }); save(); draw(); turn();
+}
+function undo() {
+  gen++; let n = S.moves.length; do n--; while (n > 0 && (n % 2 ? "b" : "w") !== S.me);
+  S.moves.length = n; P.length = n + 1; sans.length = n; S.said = null; sel = null; seesMate = 0; over = null; save(); draw(); turn();
+}
+function tryMove(from, to) {
+  const ms = cur().moves.filter(m => m.startsWith(from + to)); if (!ms.length) return false;
+  if (ms.length === 1) { play(ms[0]); return true; }
+  const d = document.createElement("div"); d.className = "pick"; d.setAttribute("role", "dialog"); d.setAttribute("aria-label", "לאיזה כלי להכתיר?");
+  d.innerHTML = `<div>${[..."qrbn"].map(c => `<button data-p="${c}" aria-label="${NAME[c]}">${piece(S.me === "w" ? c.toUpperCase() : c)}</button>`).join("")}</div>`;
+  d.onclick = e => { e.stopPropagation(); const c = e.target.closest("[data-p]")?.dataset.p; d.remove(); sel = null; c ? play(from + to + c) : draw(); };
+  d.onkeydown = e => { if (e.key === "Escape") { d.remove(); sel = null; draw(); } };
+  $("board").append(d); d.querySelector("button").focus(); return true;
+}
+// ---- hands ------------------------------------------------------------------------------------------------------
+const canMove = s => { const p = cur(), c = p?.sq[s]; return c && !over && p.turn === S.me && P.length === S.moves.length + 1 && (c < "a" ? "w" : "b") === S.me; };
+function tap(s) { if (sel && sel !== s && tryMove(sel, s)) return; sel = sel !== s && canMove(s) ? s : null; draw(); }
+let drag = null, skip = false;
+// The end of a touch does not always reach the page, so the next touch anywhere also takes down a piece left in the air. A second finger is ignored.
+const land = () => { drag = null; document.querySelectorAll(".ghost").forEach(g => g.remove()); document.querySelectorAll("#board .up").forEach(g => g.classList.remove("up")); };
+const lose = () => { const g = drag?.g; land(); if (g) { sel = null; draw(); } };
+addEventListener("pointerdown", e => { if (!e.isPrimary) return; land(); skip = false; const b = e.target.closest("#board [data-s]"); if (b && e.button === 0 && canMove(b.dataset.s)) drag = { s: b.dataset.s, x: e.clientX, y: e.clientY, id: e.pointerId }; });
+addEventListener("pointermove", e => {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (!drag.g) {
+    if (Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 7) return;
+    try { $("board").setPointerCapture(e.pointerId); } catch {}   // draw() replaces the touched square, the board itself stays
+    sel = drag.s; draw(); const from = $("board").querySelector(`[data-s=${drag.s}] svg`); if (!from) { drag = null; return; }
+    const w = from.getBoundingClientRect().width * 1.15; drag.g = from.cloneNode(true); from.classList.add("up"); drag.g.classList.add("ghost"); drag.g.style.width = drag.g.style.height = w + "px"; document.body.append(drag.g);
+  }
+  drag.g.style.left = e.clientX + "px"; drag.g.style.top = e.clientY + "px";
+});
+const drop = e => {
+  if (!drag || e.pointerId !== drag.id) return; const d = drag; land(); if (!d.g) return;
+  skip = true; setTimeout(() => skip = false, 60);
+  const to = e.type === "pointerup" && document.elementFromPoint(e.clientX, e.clientY)?.closest("[data-s]")?.dataset.s;
+  if (to && to !== d.s && tryMove(d.s, to)) return; sel = null; draw();
+};
+addEventListener("pointerup", drop); addEventListener("pointercancel", drop);
+$("board").addEventListener("lostpointercapture", e => { if (e.target === $("board") && e.pointerId === drag?.id) lose(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) lose(); });
+$("board").addEventListener("click", e => { const b = e.target.closest("[data-s]"); if (b && !skip) { b.focus({ preventScroll: true }); tap(b.dataset.s); } });
+$("board").addEventListener("keydown", e => {
+  const v = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -8, ArrowDown: 8 }[e.key], all = [...$("board").querySelectorAll("[data-s]")], i = all.indexOf(e.target);
+  if (e.key === "Enter" || e.key === " ") { if (i >= 0) { e.preventDefault(); tap(e.target.dataset.s); } return; }
+  if (!v || i < 0) return; e.preventDefault(); const n = i + v; if (n < 0 || n > 63 || (Math.abs(v) === 1 && n >> 3 !== i >> 3)) return;
+  all[i].tabIndex = -1; all[n].tabIndex = 0; all[n].focus();
+});
+$("new").onclick = fresh; $("undo").onclick = undo; $("flip").onclick = () => { S.flip = !S.flip; save(); draw(); };
+$("retry").onclick = () => { $("again").hidden = true; $("loadt").textContent = "מנסה שוב"; if (P.length) worker.postMessage({ t: "retry" }); else { worker.terminate(); boot(S); } };
+document.querySelectorAll("[name=ms]").forEach(r => r.onchange = () => { S.ms = +r.value; save(); });
+$("copy").onclick = async () => {
+  const res = over ? (over.win ? (over.win === "w" ? "1-0" : "0-1") : "1/2-1/2") : "*", me = "Player", mv = sans.map((s, i) => (i % 2 ? "" : i / 2 + 1 + ". ") + s).join(" ");
+  const t = `[Event "LoozerFish"]\n[White "${S.me === "w" ? me : "LoozerFish"}"]\n[Black "${S.me === "b" ? me : "LoozerFish"}"]\n[Variant "Misere: the checkmated side wins"]\n[Result "${res}"]\n\n${mv} ${res}\n`;
+  let ok = true; try { await navigator.clipboard.writeText(t); } catch { ok = false; }
+  $("copy").textContent = ok ? "הועתק" : "הדפדפן חסם את ההעתקה"; setTimeout(() => $("copy").textContent = "העתקת המשחק", 1800);
+};
+async function boot(d) {
+  if (!d?.moves) try { d = JSON.parse(localStorage.getItem("loozerfish")); } catch {}
+  if (d && Array.isArray(d.moves) && d.moves.every(m => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(m))) S = { moves: d.moves, me: d.me === "b" ? "b" : "w", ms: [300, 1200, 4000].includes(d.ms) ? d.ms : 1200, flip: !!d.flip, said: typeof d.said?.t === "string" ? d.said : null };
+  $("side-" + S.me).checked = true; document.querySelector(`[name=ms][value="${S.ms}"]`).checked = true;
+  try { worker = new Worker("worker.js"); } catch (x) { return failed(x); }
+  worker.onmessage = onWorker; worker.onerror = e => failed(e.message);
+  const g = gen; P = (await ask("states", { moves: S.moves, from: 0 })).map(parse); if (g !== gen) return;
+  sans = S.moves.map((m, i) => san(P[i], m, P[i + 1])); over = result(); draw(); turn();
+}
+const hot = window.claude?.hot; hot?.snapshot?.(() => S);
+if (hot?.ready) hot.ready(boot); else boot(hot?.data ?? {});
+}
+</script></body></html>

@@ -1,0 +1,725 @@
+LoozerFish runs a modified version (December 2026) of Tsumi, compiled to WebAssembly. Free software under the GNU GPL v3 (LICENSE.txt), without any warranty.
+
+Complete source = the original at https://github.com/Myonpasu/Tsumi, commit 0a85f82ec431c7222908e4ce90f90a8dcfa25497, with the patch below applied (git apply changes.txt works as it is),
+plus index.html, lines.js and worker.js of this page. The network file (net-0.bin ... net-4.bin joined) is Tsumi's own tsumi-a9ab90c98ff7.nnue.
+
+Build with Emscripten, in the source folder:
+  em++ -std=c++17 -O3 -flto -DNDEBUG -DTSUMI_FAST -msimd128 -fno-exceptions $(ls src/*.cpp | grep -vE 'main.cpp|datagen.cpp') -o engine.js \
+    -sMODULARIZE -sEXPORT_NAME=LoozerEngine -sENVIRONMENT=worker,node -sINITIAL_MEMORY=160MB -sALLOW_MEMORY_GROWTH -sMAXIMUM_MEMORY=512MB \
+    -sSTACK_SIZE=8MB -sFORCE_FILESYSTEM -sEXPORTED_RUNTIME_METHODS=ccall,FS --no-entry
+
+diff --git a/src/nnue.cpp b/src/nnue.cpp
+index aa1a5f4..42419b2 100644
+--- a/src/nnue.cpp
++++ b/src/nnue.cpp
+@@ -5,6 +5,8 @@
+ #if defined(__x86_64__) || defined(__i386__)
+ #include <immintrin.h>   // all intrinsics are declared regardless of -m flags; each kernel enables its own set
+ #define TSUMI_X86 1
++#elif defined(__wasm_simd128__)
++#include <wasm_simd128.h>
+ #endif
+ 
+ namespace NNUE {
+@@ -921,6 +923,84 @@ TSUMI_INLINE void fc0_dense_scalar(const uint8_t* __restrict u, int n, const int
+     dense_scalar(u, n, w, bias, out, outputs);
+ }
+ 
++#if defined(__wasm_simd128__)
++// WebAssembly (the engine in a web page): 128-bit registers, the same integer results as every other set.
++struct AccumWasm {
++    inline void operator()(const int16_t* __restrict parent, int16_t* __restrict child, int n,
++                           const int8_t* const* adds, int na, const int8_t* const* subs, int ns) const {
++        for (int i = 0; i < n; i += 16) {
++            v128_t v0 = wasm_v128_load(parent + i), v1 = wasm_v128_load(parent + i + 8);
++            for (int k = 0; k < na; ++k) { v0 = wasm_i16x8_add(v0, wasm_i16x8_load8x8(adds[k] + i)); v1 = wasm_i16x8_add(v1, wasm_i16x8_load8x8(adds[k] + i + 8)); }
++            for (int k = 0; k < ns; ++k) { v0 = wasm_i16x8_sub(v0, wasm_i16x8_load8x8(subs[k] + i)); v1 = wasm_i16x8_sub(v1, wasm_i16x8_load8x8(subs[k] + i + 8)); }
++            wasm_v128_store(child + i, v0);
++            wasm_v128_store(child + i + 8, v1);
++        }
++    }
++};
++
++TSUMI_INLINE v128_t clipped_units_wasm(const int16_t* psq, const int16_t* thr) {
++    const v128_t v = wasm_i16x8_add_sat(wasm_v128_load(psq), wasm_v128_load(thr));
++    return wasm_i16x8_min(wasm_i16x8_max(v, wasm_i16x8_const_splat(0)), wasm_i16x8_splat(int16_t(QA)));
++}
++
++// (a*b + 256) >> 9 = (64ab + 2^14) >> 15, the rounding multiplication of a << 3 and b << 3, as in the AVX2 version.
++TSUMI_INLINE void pair_inputs_wasm(const int16_t* __restrict acc, uint8_t* __restrict u, int H) {
++    const int half = H / 2;
++    const int16_t* thr = acc + H;
++    for (int j = 0; j < half; j += 16) {
++        const v128_t p0 = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(clipped_units_wasm(acc + j, thr + j), 3), wasm_i16x8_shl(clipped_units_wasm(acc + half + j, thr + half + j), 3));
++        const v128_t p1 = wasm_i16x8_q15mulr_sat(wasm_i16x8_shl(clipped_units_wasm(acc + j + 8, thr + j + 8), 3), wasm_i16x8_shl(clipped_units_wasm(acc + half + j + 8, thr + half + j + 8), 3));
++        wasm_v128_store(u + j, wasm_u8x16_narrow_i16x8(p0, p1));
++    }
++}
++
++// Inputs are 0..127, so they widen as signed bytes too.
++TSUMI_INLINE void dense_wasm(const uint8_t* __restrict u, int n, const int8_t* __restrict w, const int32_t* __restrict bias,
++                             int32_t* __restrict out, int outputs) {
++    for (int o = 0; o < outputs; ++o) {
++        const int8_t* row = w + size_t(o) * n;
++        v128_t s = wasm_i32x4_const_splat(0);
++        int i = 0;
++        for (; i + 8 <= n; i += 8) s = wasm_i32x4_add(s, wasm_i32x4_dot_i16x8(wasm_i16x8_load8x8(u + i), wasm_i16x8_load8x8(row + i)));
++        int32_t sum = bias[o] + wasm_i32x4_extract_lane(s, 0) + wasm_i32x4_extract_lane(s, 1) + wasm_i32x4_extract_lane(s, 2) + wasm_i32x4_extract_lane(s, 3);
++        for (; i < n; ++i) sum += int32_t(u[i]) * row[i];
++        out[o] = sum;
++    }
++}
++
++// The first layer from the chunk-major weights, skipping chunks of four zero inputs.  Each output gathers its sum in two
++// lanes, which are added together at the end.
++template <int R>   // registers of four outputs
++TSUMI_INLINE void fc0_sparse_wasm_impl(const uint8_t* __restrict u, int n, const int8_t* __restrict wc, const int32_t* __restrict bias,
++                                       int32_t* __restrict out) {
++    v128_t lo[R], hi[R];
++    for (int r = 0; r < R; ++r) lo[r] = hi[r] = wasm_i32x4_const_splat(0);
++    for (int c = 0; c < n / 4; ++c) {
++        int32_t four;
++        std::memcpy(&four, u + 4 * c, 4);
++        if (!four) continue;
++        const v128_t in = wasm_i16x8_extend_low_i8x16(wasm_i32x4_splat(four));
++        const int8_t* w = wc + size_t(c) * R * 16;
++        for (int r = 0; r < R; ++r) {
++            lo[r] = wasm_i32x4_add(lo[r], wasm_i32x4_dot_i16x8(in, wasm_i16x8_load8x8(w + 16 * r)));
++            hi[r] = wasm_i32x4_add(hi[r], wasm_i32x4_dot_i16x8(in, wasm_i16x8_load8x8(w + 16 * r + 8)));
++        }
++    }
++    for (int r = 0; r < R; ++r) {
++        const v128_t s = wasm_i32x4_add(wasm_i32x4_shuffle(lo[r], hi[r], 0, 2, 4, 6), wasm_i32x4_shuffle(lo[r], hi[r], 1, 3, 5, 7));
++        wasm_v128_store(out + 4 * r, wasm_i32x4_add(s, wasm_v128_load(bias + 4 * r)));
++    }
++}
++
++TSUMI_INLINE void fc0_sparse_wasm(const uint8_t* __restrict u, int n, const int8_t* __restrict w, const int8_t* __restrict wc,
++                                  const int32_t* __restrict bias, int32_t* __restrict out, int outputs) {
++    if (outputs == 16) fc0_sparse_wasm_impl<4>(u, n, wc, bias, out);
++    else if (outputs == 32) fc0_sparse_wasm_impl<8>(u, n, wc, bias, out);
++    else if (outputs == 64) fc0_sparse_wasm_impl<16>(u, n, wc, bias, out);
++    else dense_wasm(u, n, w, bias, out, outputs);
++}
++#endif
++
+ // The clipped (a) and squared clipped (s) activations of a layer's integer outputs, side by side: a = clamp(z >>
+ // shift, 0, 127) is the activation times 127 (z is 127 * 128 per 1.0 in the first layer, shift 7, and 127 * 64 in
+ // the second, shift 6), and s = a^2 / 127 is its square at the same scale.  Plain loops; the compiler vectorises them.
+@@ -980,8 +1060,12 @@ TSUMI_KERNEL_SET(avx2, __attribute__((target("avx2"))), AccumAVX2, pair_inputs_a
+ TSUMI_KERNEL_SET(avx512, __attribute__((target("avx512f,avx512bw"))), AccumAVX512, pair_inputs_avx512, dense_avx512, fc0_sparse_avx512)
+ TSUMI_KERNEL_SET(avx512vnni, __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni"))), AccumAVX512, pair_inputs_avx512, dense_avx512vnni, fc0_sparse_avx512vnni)
+ #else
++#if defined(__wasm_simd128__)
++TSUMI_KERNEL_SET(base, , AccumWasm, pair_inputs_wasm, dense_wasm, fc0_sparse_wasm)
++#else
+ TSUMI_KERNEL_SET(base, , AccumScalar, pair_inputs_scalar, dense_scalar, fc0_dense_scalar)
+ #endif
++#endif
+ 
+ }  // namespace
+ 
+diff --git a/src/search.cpp b/src/search.cpp
+index 6ecbde4..7a8fd98 100644
+--- a/src/search.cpp
++++ b/src/search.cpp
+@@ -155,6 +155,17 @@ static int bare_king_room(const Position& pos, Color bare) {
+     return room;
+ }
+ 
++// The empty or capturable squares next to c's king that the other side does not attack.
++static int flight_squares(const Position& pos, Color c) {
++    const Square k = pos.king_square(c);
++    const Bitboard occ = pos.pieces() ^ square_bb(k);
++    int n = 0;
++    for (Bitboard b = Bitboards::KingAttacks[k] & ~pos.pieces(c); b; b &= b - 1)
++        if (!(pos.attackers_to(lsb(b), occ) & pos.pieces(~c))) ++n;
++    return n;
++}
++constexpr int DRIVE_FROM = 1200;   // millipawns
++
+ void Thread::update_pv(int ply, Move m) {
+     pvTable[ply][0] = m;
+     int len = pvLength[ply + 1];
+@@ -218,7 +229,79 @@ int Thread::evaluate(int ply, const MoveList* ml) {
+     MoveList own;
+     if (!ml) { pos.generate_legal(own); ml = &own; }
+     const int v = NNUE::evaluate(*net, pos, accs.acc(ply, pos.side_to_move()), accs.acc(ply, ~pos.side_to_move()), NNUE::mobility(*ml));
+-    return std::max(-VALUE_MAX_EVAL + 1, std::min(VALUE_MAX_EVAL - 1, v));
++    int shade = 0;
++    // The network calls a won position won and leaves it at that, so for want of a mate in sight the winner would
++    // shuffle.  Once a side is clearly winning, its score also depends on how near its own mate looks: its king short of
++    // squares and close to the men that are to mate it, the other king short of squares too (so that it runs out of
++    // moves other than the mate).
++    if (const int drive = shared.params.drive; drive && std::abs(v) > DRIVE_FROM) {
++        const Color w = v > 0 ? pos.side_to_move() : ~pos.side_to_move();
++        const Bitboard men = pos.pieces(~w) ^ pos.pieces(~w, KING);
++        int nearest = 7;
++        for (Bitboard b = men; b;) nearest = std::min(nearest, distance(pos.king_square(w), pop_lsb(b)));
++        const int progress = 3 * (8 - flight_squares(pos, w)) + 2 * (8 - flight_squares(pos, ~w)) + 3 * (7 - nearest);   // 0-58
++        const int part = std::min(std::abs(v) - DRIVE_FROM, 800);
++        shade = drive * UNITS_PER_CP * progress / 58 * part / 800;
++        if (v < 0) shade = -shade;
++    }
++    const SearchParams& sp = shared.params;
++    if ((sp.pawnDrive || sp.stripDrive || sp.nearDrive || sp.pathDrive || sp.takeDrive) && std::abs(v) > DRIVE_FROM) {
++        // How a won game is really finished: the loser is stripped to king and pawns, a pawn runs, and the winner's king
++        // waits beside its path to be mated by it or by what it becomes.  Each stage is paid for.
++        const Color w = v > 0 ? pos.side_to_move() : ~pos.side_to_move(), l = ~w;
++        if (const Bitboard pawns = pos.pieces(l, PAWN)) {
++            const int pieces = popcount(pos.pieces(l)) - popcount(pawns) - 1;
++            int bonus = sp.stripDrive / (1 + pieces) + sp.takeDrive * (7 - std::min(pieces, 7)) / 7;
++            if (sp.pathDrive) {
++                // The nearest pawn that can walk, over empty squares, to where it attacks the king: on a neighbouring
++                // file, with at least one step still to make.  A pawn that is blocked or has gone past mates nobody.
++                const Square k = pos.king_square(w);
++                const int kf = file_of(k), up = l == WHITE ? 8 : -8;
++                int steps = 7;
++                for (Bitboard b = pawns; b;) {
++                    const Square sq = pop_lsb(b);
++                    if (std::abs(int(file_of(sq)) - kf) != 1) continue;
++                    const int n = (l == WHITE ? rank_of(k) - rank_of(sq) : rank_of(sq) - rank_of(k)) - 1;
++                    if (n < 1 || n >= steps) continue;
++                    int i = 1;
++                    while (i <= n && !(pos.pieces() & square_bb(Square(int(sq) + i * up)))) ++i;
++                    if (i > n) steps = n;
++                }
++                bonus += sp.pathDrive * (7 - steps) / 6 / (1 + pieces);
++            }
++            if (pieces == 0) {
++                int far = 0, dist = 7;
++                for (Bitboard b = pawns; b;) {
++                    const Square sq = pop_lsb(b);
++                    const int r = l == WHITE ? rank_of(sq) : 7 - rank_of(sq);
++                    const int d = distance(pos.king_square(w), Square(int(sq) + (l == WHITE ? 8 : -8)));
++                    if (r > far) far = r, dist = d;
++                    else if (r == far) dist = std::min(dist, d);
++                }
++                bonus += sp.pawnDrive * (far - 1) / 5 + sp.nearDrive * (7 - std::max(dist, 1)) / 6;
++            }
++            bonus = bonus * UNITS_PER_CP * std::min(std::abs(v) - DRIVE_FROM, 800) / 800;
++            shade += v > 0 ? bonus : -bonus;
++        }
++    }
++    if (const int contempt = shared.params.contempt; contempt && !shared.limits.infinite) {
++        // Contempt: draws come from traded-down positions, so the engine's own side likes material on the board, both
++        // sides' alike, and a draw (0) is worth less to it than playing on.
++        const int material = popcount(pos.pieces(PAWN)) + 3 * popcount(pos.pieces(KNIGHT, BISHOP)) + 5 * popcount(pos.pieces(ROOK)) + 9 * popcount(pos.pieces(QUEEN));
++        const int keep = contempt * UNITS_PER_CP * std::min(material, 78) / 78;
++        shade += pos.side_to_move() == stack[0].side_to_move() ? keep : -keep;
++    }
++    return std::max(-VALUE_MAX_EVAL + 1, std::min(VALUE_MAX_EVAL - 1, v + shade));
++}
++
++// A side that is winning and gets no nearer to it has less and less of a win: without this the fifty-move rule is
++// noticed only when it comes within the search's horizon, and the engine shuffles until then.
++int Thread::aged(int v, const Position& pos) const {
++    const int f = shared.params.fifty;
++    if (!f || v == VALUE_NONE) return v;
++    // With fiftyWon only the part of the score beyond a clear advantage fades: a balanced game is judged as before.
++    const int keep = shared.params.fiftyWon ? std::max(-DRIVE_FROM, std::min(v, +DRIVE_FROM)) : 0;
++    return keep + (v - keep) * std::max(0, f - pos.rule50_count()) / f;
+ }
+ 
+ void Thread::update_quiet_stats(Stack* s, int ply, Move best, Move* quiets, int quietCount, int depth) {
+@@ -290,21 +373,24 @@ int Thread::qsearch(int alpha, int beta, int ply, int qdepth) {
+     // Depth bound: beyond QS_MAX_PLY quiescence plies a node that is not in check stands pat.  Capture, check
+     // and recapture sequences are otherwise unbounded, and with several queens and exposed kings they run 40
+     // plies deep and explode.  (A node in check still searches its evasions, which branch little.)
+-    if (!inCheck && qdepth >= QS_MAX_PLY) return evaluate(ply, &ml);
++    if (!inCheck && qdepth >= QS_MAX_PLY) return aged(evaluate(ply, &ml), pos);
+ 
+-    int best, staticEval = VALUE_NONE;
++    int best, staticEval = VALUE_NONE, rawEval = VALUE_NONE;
+     if (inCheck) {
+         best = -VALUE_INFINITE;
+     } else {
+         staticEval = (tte.hit && tte.eval != VALUE_NONE) ? tte.eval : evaluate(ply, &ml);
++        rawEval = staticEval;
++        staticEval = aged(staticEval, pos);
+         // A hash table bound on the score that is a better estimate replaces the evaluation as the stand-pat score,
+         // and is stored as the position's evaluation - but not a mate score, whose distance depends on the ply.
+         if (tte.hit && tte.score != VALUE_NONE && !is_mate_score(tte.score) &&
+             ((tte.bound == BOUND_LOWER && tte.score > staticEval) || (tte.bound == BOUND_UPPER && tte.score < staticEval)))
+             staticEval = tte.score;
++        if (!shared.params.fifty) rawEval = staticEval;
+         best = staticEval;
+         if (best >= beta) {
+-            if (!tte.hit || tte.bound == BOUND_NONE) shared.tt.store(pos.key(), best, staticEval, MOVE_NONE, -1, BOUND_LOWER, ply);
++            if (!tte.hit || tte.bound == BOUND_NONE) shared.tt.store(pos.key(), best, rawEval, MOVE_NONE, -1, BOUND_LOWER, ply);
+             return best;
+         }
+         if (best > alpha) alpha = best;
+@@ -398,7 +484,7 @@ int Thread::qsearch(int alpha, int beta, int ply, int qdepth) {
+     }
+ 
+     Bound bound = best >= beta ? BOUND_LOWER : BOUND_UPPER;
+-    shared.tt.store(pos.key(), best, staticEval, bestMove, ttDepth, bound, ply);
++    shared.tt.store(pos.key(), best, rawEval, bestMove, ttDepth, bound, ply);
+     return best;
+ }
+ 
+@@ -470,6 +556,8 @@ int Thread::search(int alpha, int beta, int depth, int ply, bool cutNode) {
+         staticEval = (tte.hit && tte.eval != VALUE_NONE) ? tte.eval : evaluate(ply, &ml);
+         if (!tte.hit) shared.tt.store(pos.key(), VALUE_NONE, staticEval, MOVE_NONE, -8, BOUND_NONE, ply);
+     }
++    const int rawEval = staticEval;   // what the hash table keeps: the same position may come back at another count
++    staticEval = aged(staticEval, pos);
+     s->staticEval = staticEval;
+     const bool improving = !inCheck && ply >= 2 && ss[ply - 2].staticEval != VALUE_NONE && staticEval > ss[ply - 2].staticEval;
+ 
+@@ -523,7 +611,7 @@ int Thread::search(int alpha, int beta, int depth, int ply, bool cutNode) {
+     Move bestMove = MOVE_NONE;
+     Move quiets[256];
+     int quietCount = 0;
+-    int moveCount = 0;
++    int moveCount = 0, checkCount = 0;
+ 
+     for (int i = 0; i < n; ++i) {
+         int bi = i;
+@@ -537,6 +625,11 @@ int Thread::search(int alpha, int beta, int depth, int ply, bool cutNode) {
+         const bool quiet = !capture && !promo;
+         const Piece pc = pos.moved_piece(m);
+         moveCount++;
++        checkCount += gc;
++        // Checks are searched before the quiet moves, and a side with several queens and rooks has dozens: counted as
++        // moves already tried, they would have every quiet move pruned near the leaves, and the engine would check for
++        // ever instead of making the quiet move that wins.
++        const int lateCount = shared.params.quietCount && quiet && !gc ? moveCount - checkCount : moveCount;
+ 
+         int hist = 0;
+         if (quiet) {
+@@ -547,7 +640,7 @@ int Thread::search(int alpha, int beta, int depth, int ply, bool cutNode) {
+ 
+         // Pruning of late quiet non-forcing moves at shallow depth.
+         if (!rootNode && !inCheck && quiet && !gc && best > -VALUE_MATE_IN_MAX_PLY) {
+-            if (depth <= 8 && moveCount >= LMPTable[std::min(depth, 15)] + 2 * improving) continue;
++            if (depth <= 8 && lateCount >= LMPTable[std::min(depth, 15)] + 2 * improving) continue;
+             if (depth <= 6 && staticEval != VALUE_NONE && staticEval + 120 + 100 * depth <= alpha && std::abs(alpha) < VALUE_MAX_EVAL) continue;
+             if (depth <= 3 && hist < -3000 * depth) continue;
+         }
+@@ -570,7 +663,7 @@ int Thread::search(int alpha, int beta, int depth, int ply, bool cutNode) {
+         // LMR_CHECK_MOVES-th move on, by a ply less than a quiet move: they seldom cause a cutoff, and searching
+         // every one of them at full depth would cost most of the nodes.
+         if (depth >= 3 && moveCount > 1 + 2 * rootNode && (!gc || moveCount >= LMR_CHECK_MOVES) && (quiet || moveCount > 6)) {
+-            int r = LMRTable[std::min(depth, 63)][std::min(moveCount, 63)];
++            int r = LMRTable[std::min(depth, 63)][std::max(1, std::min(lateCount, 63))];
+             if (gc) r--;
+             if (pvNode) r--;
+             if (cutNode) r++;
+@@ -639,7 +732,7 @@ int Thread::search(int alpha, int beta, int depth, int ply, bool cutNode) {
+     // searchmoves): its result is not the position's.
+     if (!(rootNode && (!rootExcluded.empty() || !shared.limits.searchMoves.empty()))) {
+         Bound bound = best >= beta ? BOUND_LOWER : (pvNode && bestMove != MOVE_NONE) ? BOUND_EXACT : BOUND_UPPER;
+-        shared.tt.store(pos.key(), best, staticEval, bestMove, depth, bound, ply);
++        shared.tt.store(pos.key(), best, rawEval, bestMove, depth, bound, ply);
+     }
+     return best;
+ }
+@@ -699,6 +792,30 @@ SearchResult Thread::iterative_deepening() {
+     result.score = -VALUE_INFINITE;
+ 
+     const int multiPV = std::max(1, std::min(shared.params.multiPV, allowedRootMoves));
++
++    // A forced selfmate, looked for first in a share of the move's time: all of the share when the game is going well,
++    // a fifth of it otherwise.
++    if (id == 0 && shared.params.solverShare > 0 && multiPV == 1 && lim.searchMoves.empty() && !lim.infinite && shared.tm.optimum() > 0) {
++        const int last = shared.tm.last_score();
++        double ms = double(shared.tm.optimum()) * shared.params.solverShare / 100;
++        if (last == VALUE_NONE || last < 500) ms /= 5;
++        const auto until = shared.startTime + std::chrono::microseconds(int64_t(ms * 1000));
++        const auto proof = shared.solver.solve(stack[0], shared.rootHistory, until, shared.stop);
++        nodes += proof.nodes;
++        if (proof.proven) {
++            result.bestMove = proof.move;
++            result.score = proof.plies < MAX_PLY ? mate_in(proof.plies) : VALUE_MATE_IN_MAX_PLY;
++            result.depth = proof.plies;
++            result.pv = {proof.move};
++            RootLine line;
++            line.move = proof.move; line.score = result.score; line.depth = proof.plies; line.pv = result.pv;
++            result.lines = {line};
++            selDepth = proof.plies;
++            report_lines(result.lines, 1);
++            shared.stop = true;
++            return result;
++        }
++    }
+     std::vector<RootLine> lines(multiPV);
+ 
+     // Time management (main thread, game clock only): the search stops at the first iteration boundary past
+@@ -855,6 +972,7 @@ void Engine::new_game() {
+     shared.tt.clear();
+     for (auto& t : threads) t->clear_history();
+     shared.tm.new_game();
++    shared.solver.clear();
+ }
+ 
+ void Engine::set_position(const Position& pos, const std::vector<Key>& history) {
+@@ -891,7 +1009,7 @@ void Engine::start_search_async(const Limits& limits) {
+     // Cleared here, before the search thread exists, so that a stop sent right after go is never lost.
+     shared.stop = false;
+     stopRequested = false;
+-    mainThread = std::thread([this, limits] {
++    auto body = [this, limits] {
+         SearchResult r = run(limits);
+         // An infinite search reports its move only when told to stop, even if it has finished (UCI).
+         while (limits.infinite && !stopRequested) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+@@ -900,7 +1018,12 @@ void Engine::start_search_async(const Limits& limits) {
+             shared.output("info nodes " + std::to_string(r.nodes) + " nps " + std::to_string(ms > 0 ? r.nodes * 1000 / ms : r.nodes) + " time " + std::to_string(ms));
+         }
+         if (shared.output) shared.output("bestmove " + (r.bestMove == MOVE_NONE ? std::string("0000") : move_to_string(r.bestMove)));
+-    });
++    };
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    body();   // no threads in a web page: go returns when the search is over (never send it go infinite)
++#else
++    mainThread = std::thread(body);
++#endif
+ }
+ 
+ void Engine::stop() {
+diff --git a/src/search.h b/src/search.h
+index fa6990e..2a57024 100644
+--- a/src/search.h
++++ b/src/search.h
+@@ -3,6 +3,7 @@
+ #include "tt.h"
+ #include "nnue.h"
+ #include "timeman.h"
++#include "solver.h"
+ #include <atomic>
+ #include <chrono>
+ #include <vector>
+@@ -30,10 +31,28 @@ struct Limits {
+     std::vector<Move> searchMoves;   // "go searchmoves": restrict the root to these moves (empty = all)
+ };
+ 
++// The build a person plays against (tools/build_fast.sh) has the terms that finish won games switched on by default.
++#ifdef TSUMI_FAST
++constexpr bool FAST = true;
++#else
++constexpr bool FAST = false;
++#endif
++
+ struct SearchParams {
+     int moveOverhead = 30;   // ms
+     bool silent = false;     // suppress UCI info output (datagen, rescore, bench)
+     int multiPV = 1;         // number of principal variations to report
++    int contempt = 0;        // centipawns: the engine's own side values a full board this much above a draw (0 in datagen)
++    int drive = FAST ? 100 : 0;           // centipawns: how much a clearly winning side is paid for bringing its own mate nearer
++    bool quietCount = false; // late-move pruning and reductions of quiet moves do not count the checks searched before them
++    int fifty = FAST ? 150 : 0;           // 0: off; else an evaluation shrinks to (fifty - n) / fifty after n half-moves without progress
++    bool fiftyWon = false;   // the above only for what an evaluation has beyond a clear advantage
++    int pawnDrive = FAST ? 100 : 0;       // centipawns: paid to a clearly winning side as the opponent's last pawns come near promotion
++    int stripDrive = FAST ? 100 : 0;      // centipawns: likewise for taking the opponent's pieces while it still has a pawn
++    int nearDrive = FAST ? 60 : 0;       // centipawns: likewise for keeping its king near the path of the most advanced of those pawns
++    int pathDrive = 0;       // centipawns: likewise for a king that one of those pawns can walk up to and check
++    int takeDrive = 0;       // centipawns: likewise for each piece taken, however many are left
++    int solverShare = 0;     // % of a timed move spent looking for a forced selfmate first (0: off)
+ };
+ 
+ struct RootLine {
+@@ -85,6 +104,7 @@ private:
+     bool is_repetition(int ply) const;
+     int repetitions(int ply) const;        // earlier occurrences of the position at ply (game and search path)
+     int repetition_value(int ply);         // the score of a repeated position: a draw, except against a bare king
++    int aged(int v, const Position& pos) const;   // the evaluation v with the fifty-move count taken into account
+     void check_time();
+     void update_quiet_stats(Stack* ss, int ply, Move best, Move* quiets, int quietCount, int depth);
+     void update_pv(int ply, Move m);
+@@ -132,6 +152,7 @@ public:
+     SearchParams params;
+     TimePoint startTime;
+     TimeManager tm;   // budget for this move; the search stops at an iteration boundary past its scaled optimum, anywhere past its maximum
++    SelfmateSolver solver;
+     Position rootPos;
+     std::vector<Key> rootHistory;
+     std::function<void(const std::string&)> output;   // where to print info/bestmove lines
+diff --git a/src/tt.cpp b/src/tt.cpp
+index 1e0de0b..0c1a86f 100644
+--- a/src/tt.cpp
++++ b/src/tt.cpp
+@@ -24,6 +24,11 @@ void TranspositionTable::clear() {
+     // Clear with several threads: large tables take a while otherwise (and this is when their pages are
+     // first touched, which costs more than the zeroing).
+     size_t n = entries;
++#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
++    std::memset(table, 0, n * sizeof(TTEntry));   // a web page may have no threads
++    generation = 1;
++    return;
++#endif
+     unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+     if (n < (1u << 20)) nt = 1;
+     std::vector<std::thread> th;
+diff --git a/src/uci.cpp b/src/uci.cpp
+index 1b48cac..bf68c8d 100644
+--- a/src/uci.cpp
++++ b/src/uci.cpp
+@@ -132,6 +132,18 @@ void cmd_setoption(UciState& st, std::istringstream& is) {
+     else if (name == "EvalFile") { st.evalFile = value; try_load_net(st, true); }
+     else if (name == "MoveOverhead") st.engine.shared.params.moveOverhead = std::max(0, std::atoi(value.c_str()));
+     else if (name == "MultiPV") st.engine.shared.params.multiPV = std::max(1, std::min(256, std::atoi(value.c_str())));
++    else if (name == "Contempt") st.engine.shared.params.contempt = std::max(0, std::min(300, std::atoi(value.c_str())));
++    else if (name == "Drive") st.engine.shared.params.drive = std::max(0, std::min(500, std::atoi(value.c_str())));
++    else if (name == "QuietCount") st.engine.shared.params.quietCount = value == "true";
++    else if (name == "Fifty") st.engine.shared.params.fifty = std::atoi(value.c_str()) < 101 ? 0 : std::min(1000, std::atoi(value.c_str()));
++    else if (name == "FiftyWon") st.engine.shared.params.fiftyWon = value == "true";
++    else if (name == "PawnDrive") st.engine.shared.params.pawnDrive = std::max(0, std::min(500, std::atoi(value.c_str())));
++    else if (name == "StripDrive") st.engine.shared.params.stripDrive = std::max(0, std::min(500, std::atoi(value.c_str())));
++    else if (name == "NearDrive") st.engine.shared.params.nearDrive = std::max(0, std::min(500, std::atoi(value.c_str())));
++    else if (name == "PathDrive") st.engine.shared.params.pathDrive = std::max(0, std::min(500, std::atoi(value.c_str())));
++    else if (name == "TakeDrive") st.engine.shared.params.takeDrive = std::max(0, std::min(500, std::atoi(value.c_str())));
++    else if (name == "SolverShare") st.engine.shared.params.solverShare = std::max(0, std::min(90, std::atoi(value.c_str())));
++    else if (name == "SolverReplies") st.engine.shared.solver.maxReplies = std::max(1, std::min(250, std::atoi(value.c_str())));
+     else print_line("info string unknown option " + name);
+ }
+ 
+@@ -196,13 +208,25 @@ void cmd_bench(UciState& st, int depth) {
+ }
+ 
+ void print_uci_options(const UciState& st) {
+-    print_line(std::string("id name Tsumi ") + VERSION + "\n"
++    print_line(std::string("id name Tsumi ") + (FAST ? "Fast " : "") + VERSION + "\n"
+                "id author Sean Adamson\n"
+                "option name Hash type spin default " + std::to_string(st.hashMB) + " min 1 max 1048576\n"
+                "option name Threads type spin default " + std::to_string(st.threads) + " min 1 max 512\n"
+                "option name EvalFile type string default " + st.evalFile + "\n"
+                "option name MultiPV type spin default 1 min 1 max 256\n"
+                "option name MoveOverhead type spin default 30 min 0 max 5000\n"
++               "option name Contempt type spin default 0 min 0 max 300\n"
++               "option name Drive type spin default " + std::to_string(st.engine.shared.params.drive) + " min 0 max 500\n"
++               "option name QuietCount type check default false\n"
++               "option name Fifty type spin default " + std::to_string(st.engine.shared.params.fifty) + " min 0 max 1000\n"
++               "option name FiftyWon type check default false\n"
++               "option name PawnDrive type spin default " + std::to_string(st.engine.shared.params.pawnDrive) + " min 0 max 500\n"
++               "option name StripDrive type spin default " + std::to_string(st.engine.shared.params.stripDrive) + " min 0 max 500\n"
++               "option name NearDrive type spin default " + std::to_string(st.engine.shared.params.nearDrive) + " min 0 max 500\n"
++               "option name PathDrive type spin default 0 min 0 max 500\n"
++               "option name TakeDrive type spin default 0 min 0 max 500\n"
++               "option name SolverShare type spin default 0 min 0 max 90\n"
++               "option name SolverReplies type spin default 6 min 1 max 250\n"
+                "uciok");
+ }
+ 
+@@ -451,3 +475,32 @@ int rescore_main(int argc, char** argv) {
+     if (!load_net_or_report(evalFile)) return 1;
+     return run_rescore(opt) ? 0 : 1;
+ }
++
++#if defined(__EMSCRIPTEN__)
++#include <emscripten.h>
++// The web page's way in: one UCI command at a time, answered through print_line.  The rules work before the network has
++// arrived; "loadnet" is sent once its file is there.  "state" describes the position for the board.
++static UciState& web_state() {
++    static UciState* st = [] {
++        init_engine();
++        UciState* s = new UciState;
++        s->hashMB = 32;
++        s->pos.set(START_FEN);
++        s->engine.set_hash(s->hashMB);
++        return s;
++    }();
++    return *st;
++}
++
++extern "C" EMSCRIPTEN_KEEPALIVE void tsumi_command(const char* line) {
++    UciState& st = web_state();
++    const std::string cmd = line;
++    if (cmd == "loadnet") { try_load_net(st, true); return; }
++    if (cmd != "state") { handle_command(st, cmd); return; }
++    MoveList ml;
++    st.pos.generate_legal(ml);
++    std::string s = "state " + st.pos.fen() + "|";
++    for (Move m : ml) s += move_to_string(m) + (st.pos.gives_check(m) ? "+ " : " ");
++    print_line(s + "|" + (st.pos.in_check() ? "1" : "0") + "|" + (st.pos.is_dead_position() ? "1" : "0"));
++}
++#endif
+diff --git a/src/solver.cpp b/src/solver.cpp
+new file mode 100644
+index 0000000..402b4e5
+--- /dev/null
++++ b/src/solver.cpp
+@@ -0,0 +1,136 @@
++#include "solver.h"
++#include <algorithm>
++
++namespace {
++constexpr size_t TABLE_SIZE = size_t(1) << 20;   // entries (32 MB), allocated at the first use
++constexpr Key ATTACKER_KEY = 0x9E3779B97F4A7C15ULL;
++}
++
++void SelfmateSolver::clear() { std::fill(table.begin(), table.end(), Entry()); }
++
++bool SelfmateSolver::out_of_time() {
++    if (aborted) return true;
++    if ((nodes & 63) == 0 && (stop->load(std::memory_order_relaxed) || std::chrono::steady_clock::now() >= deadline)) aborted = true;
++    return aborted;
++}
++
++// The table stores what is known of a position.  A disproof may rest on a repetition or on the fifty-move count of
++// the line that led to it, so it holds for the current solve only; a proof always ends in checkmates.
++void SelfmateSolver::load(Child& c, int ply) const {
++    if (c.fixed) return;
++    for (size_t i = 0; i < 2; ++i) {
++        const Entry& e = table[((c.key & (TABLE_SIZE - 1)) ^ i)];
++        if (e.key != c.key) continue;
++        if (e.pn == 0 ? ply + 1 + e.plies <= limit : e.gen == gen) { c.pn = e.pn; c.dn = e.dn; c.plies = e.plies; }
++        return;
++    }
++}
++
++void SelfmateSolver::store(Key key, uint32_t pn, uint32_t dn, int plies, Move move) {
++    Entry& a = table[key & (TABLE_SIZE - 1)];
++    Entry& b = table[(key & (TABLE_SIZE - 1)) ^ 1];
++    auto worth = [&](const Entry& e) { return e.key == key ? -1 : e.key == 0 ? 0 : e.pn == 0 ? 3 : e.gen == gen ? 2 : 1; };
++    Entry& e = b.key == key ? b : a.key == key ? a : worth(a) <= worth(b) ? a : b;
++    e.key = key; e.pn = pn; e.dn = dn; e.plies = uint16_t(plies); e.move = move; e.gen = gen;
++}
++
++bool SelfmateSolver::repeated(Key key, int ply) const {
++    for (size_t i = 0; i < pathBase + ply + 1; ++i) if (path[i] == key) return true;
++    return false;
++}
++
++// One node of df-pn: expands pos until its proof number reaches thpn or its disproof number reaches thdn.
++// At the attacker's nodes one move must work, at the defender's every move must.
++void SelfmateSolver::mid(const Position& pos, int ply, uint32_t thpn, uint32_t thdn) {
++    nodes++;
++    const bool orNode = pos.side_to_move() == attacker;
++    const Key posKey = pos.key() ^ (attacker == WHITE ? 0 : ATTACKER_KEY);
++    path[pathBase + ply] = pos.key();
++    MoveList ml;
++    pos.generate_legal(ml);
++    std::vector<Child> kids;
++    kids.reserve(ml.size);
++    for (Move m : ml) {
++        Position next = pos;
++        next.do_move(m);
++        Child c{m, next.key() ^ (attacker == WHITE ? 0 : ATTACKER_KEY), 1, 1, 0, false};
++        MoveList replies;
++        next.generate_legal(replies);
++        const bool check = next.in_check();
++        auto fail = [&] { c.pn = INF; c.dn = 0; c.fixed = true; };
++        if (replies.size == 0) {
++            if (!orNode && check) { c.pn = 0; c.dn = INF; c.fixed = true; }   // the attacker is mated: proven
++            else fail();                                                     // stalemate, or the attacker gave mate
++        } else if (next.rule50_count() >= 100 || next.bare_king(~attacker) || next.is_dead_position()
++                   || ply + 1 >= limit || repeated(next.key(), ply)) fail();
++        else if (orNode) {
++            if (!check && replies.size > maxReplies) continue;   // too free an answer: not a forcing move
++            c.pn = uint32_t(replies.size) + (check ? 0 : 1);
++        }
++        kids.push_back(c);
++    }
++    while (true) {
++        uint32_t pn = orNode ? INF : 0, dn = orNode ? 0 : INF, second = INF;
++        int best = -1, plies = orNode ? 1 << 14 : 0;
++        for (size_t i = 0; i < kids.size(); ++i) {
++            Child& c = kids[i];
++            load(c, ply);
++            const uint32_t key = orNode ? c.pn : c.dn, sum = orNode ? c.dn : c.pn;
++            uint32_t& mn = orNode ? pn : dn;
++            uint32_t& total = orNode ? dn : pn;
++            total = std::min(INF, total + sum);
++            if (key < mn || best < 0 || (orNode && key == 0 && c.plies + 1 < plies)) {
++                if (key < mn || best < 0) second = best < 0 ? INF : mn;
++                mn = key; best = int(i);
++            } else if (key < second) second = key;
++            if (orNode) { if (c.pn == 0) plies = std::min(plies, c.plies + 1); }
++            else plies = std::max(plies, c.plies + 1);
++        }
++        if (kids.empty()) { pn = INF; dn = 0; }
++        if (pn == 0 || dn == 0 || pn >= thpn || dn >= thdn) {
++            store(posKey, pn, dn, pn == 0 ? plies : 0, best >= 0 ? kids[best].move : MOVE_NONE);
++            return;
++        }
++        if (out_of_time()) { store(posKey, pn, dn, 0, MOVE_NONE); return; }
++        Child& c = kids[best];
++        Position next = pos;
++        next.do_move(c.move);
++        const uint32_t slack = std::min(INF, second + second / 4 + 1);
++        if (orNode) mid(next, ply + 1, std::min(thpn, slack), std::min(INF, thdn - dn + c.dn));
++        else        mid(next, ply + 1, std::min(INF, thpn - pn + c.pn), std::min(thdn, slack));
++    }
++}
++
++SelfmateSolver::Result SelfmateSolver::solve(const Position& root, const std::vector<Key>& history,
++                                             std::chrono::steady_clock::time_point until, const std::atomic<bool>& stopFlag) {
++    Result r;
++    attacker = root.side_to_move();
++    if (root.bare_king(~attacker)) return r;
++    if (table.empty()) table.resize(TABLE_SIZE);
++    nodes = 0;
++    aborted = false;
++    deadline = until;
++    stop = &stopFlag;
++    limit = MAX_DEPTH;
++    const size_t reversible = std::min(history.size(), size_t(root.rule50_count()));
++    path.assign(history.end() - reversible, history.end());
++    pathBase = path.size();
++    path.resize(pathBase + MAX_DEPTH + 2);
++    const Key key = root.key() ^ (attacker == WHITE ? 0 : ATTACKER_KEY);
++    // The first proof is seldom the shortest: with time left, look for one at least two moves (four plies) shorter.
++    while (!aborted) {
++        ++gen;   // what failed under the old limit says nothing new, but the proof numbers do not carry over either
++        mid(root, 0, INF, INF);
++        int plies = 0;
++        for (size_t i = 0; i < 2; ++i) {
++            const Entry& e = table[(key & (TABLE_SIZE - 1)) ^ i];
++            // A proof reused from the table may have been found with fewer moves on the fifty-move count.
++            if (e.key == key && e.pn == 0 && e.move != MOVE_NONE && e.plies <= limit && root.rule50_count() + e.plies < 100)
++                r.proven = true, r.move = e.move, r.plies = plies = e.plies;
++        }
++        if (plies <= 6) break;   // not proven, or short enough for the main search's own horizon
++        limit = plies - 4;
++    }
++    r.nodes = nodes;
++    return r;
++}
+diff --git a/src/solver.h b/src/solver.h
+new file mode 100644
+index 0000000..b757e9d
+--- /dev/null
++++ b/src/solver.h
+@@ -0,0 +1,41 @@
++// A proof-number search (df-pn) for forced selfmates.  The main search is wide and shallow once one side has
++// several queens; a forced selfmate is narrow and deep - checks and moves that leave the opponent few replies -
++// and this search follows how few replies there are.  It only ever answers with a proof.
++#pragma once
++#include "position.h"
++#include <atomic>
++#include <chrono>
++#include <vector>
++
++class SelfmateSolver {
++public:
++    struct Result { bool proven = false; Move move = MOVE_NONE; int plies = 0; uint64_t nodes = 0; };
++    void clear();
++    // Looks for a line that forces the side to move in root to be checkmated, until the deadline or stop.
++    // history: the keys of the game's earlier positions (repeating one of them counts as failing).
++    Result solve(const Position& root, const std::vector<Key>& history,
++                 std::chrono::steady_clock::time_point deadline, const std::atomic<bool>& stop);
++    int maxReplies = 6;   // a quiet move is tried only if it leaves the opponent at most this many replies
++
++private:
++    struct Entry { Key key = 0; uint32_t pn = 1, dn = 1; uint16_t plies = 0; Move move = MOVE_NONE; uint32_t gen = 0; };
++    struct Child { Move move; Key key; uint32_t pn, dn; uint16_t plies; bool fixed; };
++    static constexpr uint32_t INF = 100000000;
++    static constexpr int MAX_DEPTH = 80;
++    void mid(const Position& pos, int ply, uint32_t thpn, uint32_t thdn);
++    void load(Child& c, int ply) const;
++    void store(Key key, uint32_t pn, uint32_t dn, int plies, Move move);
++    bool repeated(Key key, int ply) const;
++    bool out_of_time();
++
++    std::vector<Entry> table;
++    std::vector<Key> path;          // the positions since the last irreversible move, then the current line
++    size_t pathBase = 0;
++    int limit = MAX_DEPTH;          // the longest line, in plies, that counts as a proof
++    Color attacker = WHITE;
++    uint32_t gen = 0;
++    uint64_t nodes = 0;
++    bool aborted = false;
++    std::chrono::steady_clock::time_point deadline;
++    const std::atomic<bool>* stop = nullptr;
++};
